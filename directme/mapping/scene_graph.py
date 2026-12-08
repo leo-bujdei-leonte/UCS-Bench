@@ -120,12 +120,6 @@ class ObservationRecord:
     keyframe_path: str | None = None
     bbox_xyxy: tuple[float, float, float, float] | None = None
     bbox_area: float = 0.0  # used for keyframe selection
-    # Per-observation detector label (v0.6+): enables track-level semantic
-    # voting and query-time label-consistency scoring. Older graphs simply
-    # carry ``None`` and consumers fall back to the node-level label.
-    label: str | None = None
-    # Per-observation mask quality (e.g. SAM2 predicted IoU), when available.
-    mask_score: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return _jsonable(self.__dict__)
@@ -135,8 +129,6 @@ class ObservationRecord:
         kwargs = dict(data)
         kwargs.setdefault("pose_confidence", 1.0)
         kwargs.setdefault("bbox_area", 0.0)
-        kwargs.setdefault("label", None)
-        kwargs.setdefault("mask_score", None)
         return cls(**kwargs)
 
 
@@ -153,37 +145,12 @@ class EntityNode:
     place_id: str | None = None
     created_at: float | None = None
     updated_at: float | None = None
-    # First time this node was observed (v0.6+). Persisted explicitly so the
-    # causal candidate filter does not depend on ``observations[0]``, which is
-    # unreliable once the observation list is truncated to the most recent
-    # ``max_observations`` entries.
-    first_seen_timestamp: float | None = None
     # NOTE: ``spatial_egocentric_dynamic`` is *intentionally not* a field on
     # the node. Egocentric state is computed per-query by
     # :func:`directme.retrieval.egocentric.render_egocentric` and lives on the
     # per-query :class:`RetrievedItem`. Keeping it off the node guarantees
     # that saving the graph after a query never persists a stale camera-frame
     # snapshot. See architecture invariant 4 in docs/architecture.md.
-
-    @property
-    def first_seen(self) -> float | None:
-        """Best-effort first-sighting time for causal filtering.
-
-        Preference order: the explicitly persisted ``first_seen_timestamp``,
-        then ``created_at`` (the node's spawn time — for pre-v0.6 graphs this
-        is the most accurate signal), then the oldest surviving observation
-        (unreliable once the list is truncated, but better than nothing).
-        """
-        if self.first_seen_timestamp is not None:
-            return float(self.first_seen_timestamp)
-        if self.created_at is not None:
-            return float(self.created_at)
-        if self.observations:
-            try:
-                return float(self.observations[0].timestamp)
-            except (TypeError, ValueError):
-                pass
-        return None
 
     @property
     def p_world(self) -> np.ndarray:
@@ -351,7 +318,6 @@ class EntityNode:
             "track_ids": self.track_ids,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
-            "first_seen_timestamp": self.first_seen_timestamp,
         }
 
     @classmethod
@@ -373,7 +339,6 @@ class EntityNode:
             track_ids=list(data.get("track_ids", [])),
             created_at=data.get("created_at"),
             updated_at=data.get("updated_at"),
-            first_seen_timestamp=data.get("first_seen_timestamp"),
         )
 
 
@@ -501,7 +466,6 @@ class SceneGraph:
         pose_confidence: float = 1.0,
         keyframe_path: str | None = None,
         bbox_xyxy: tuple[float, float, float, float] | None = None,
-        mask_score: float | None = None,
     ) -> tuple[EntityNode, str]:
         attributes = dict(attributes or {})
         if "color" in attributes:
@@ -534,8 +498,6 @@ class SceneGraph:
             keyframe_path=keyframe_path,
             bbox_xyxy=bbox_xyxy,
             bbox_area=float(bbox_area),
-            label=label,
-            mask_score=None if mask_score is None else float(mask_score),
         )
 
         if match is None:
@@ -558,7 +520,6 @@ class SceneGraph:
                 track_ids=[track_id] if track_id else [],
                 created_at=float(timestamp),
                 updated_at=float(timestamp),
-                first_seen_timestamp=float(timestamp),
             )
             self.nodes[node_id] = node
             return node, "spawn"
@@ -575,16 +536,34 @@ class SceneGraph:
         return match, "merge"
 
     def build_edges(self, k: int = 5, max_distance_m: float = 2.0) -> None:
+        # Produces exactly the edges of the plain all-pairs loop (every other node within
+        # max_distance_m, stable-sorted by distance, first k), but much faster: that loop
+        # read node.p_world (list -> validated array) twice per pair in Python, ~9 s per
+        # call at ~700 nodes, and the mapping engine calls this after every chunk.
+        # numpy only shortlists candidates; their distances are then recomputed with the
+        # same np.linalg.norm call as before, so filtering, tie order and rounding match.
         self.edges = []
         nodes = list(self.nodes.values())
-        for src in nodes:
+        points = np.stack([node.p_world for node in nodes]) if len(nodes) > 1 else None
+        for i, src in enumerate(nodes):
             distances: list[tuple[float, EntityNode]] = []
-            for dst in nodes:
-                if src.node_id == dst.node_id:
-                    continue
-                d = float(np.linalg.norm(src.p_world - dst.p_world))
-                if d <= max_distance_m:
-                    distances.append((d, dst))
+            if points is not None:
+                diff = points - points[i]
+                approx = np.sqrt(np.einsum("ij,ij->i", diff, diff))
+                approx[i] = np.inf
+                cutoff = float(max_distance_m)
+                if 0 < k < len(nodes) - 1:
+                    # The true k nearest all lie within the k-th smallest approximate
+                    # distance plus rounding error (summation order differs from norm).
+                    cutoff = min(cutoff, float(np.partition(approx, k - 1)[k - 1]))
+                slack = 1e-9 * max(1.0, abs(cutoff))
+                for j in np.flatnonzero(approx <= cutoff + slack):
+                    dst = nodes[j]
+                    if src.node_id == dst.node_id:
+                        continue
+                    d = float(np.linalg.norm(points[i] - points[j]))
+                    if d <= max_distance_m:
+                        distances.append((d, dst))
             for d, dst in sorted(distances, key=lambda x: x[0])[:k]:
                 self.edges.append(
                     {
